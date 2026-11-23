@@ -377,8 +377,17 @@ run_per_host() {
   # one httpx pass over the entire list, then only alive hosts get a pipeline
   ALIVE_PARTIAL=0
   if [ "$CONTINUE" = 1 ] && [ -s "$OUT/.alive-batch.txt" ]; then
-    [ -f "$OUT/.alive-partial" ] && ALIVE_PARTIAL=$(cat "$OUT/.alive-partial" 2>/dev/null || echo 0)
+    # The alive list is frozen at this point: the probe already happened and
+    # every host in it gets a pipeline. Carrying a stale "partial" verdict
+    # forward made each child mark discovery httpx=partial, which blocked every
+    # host from ever completing (0/N for two days on a 15k-host run).
+    ALIVE_PARTIAL=$(cat "$OUT/.alive-partial" 2>/dev/null || echo 0)
     case "${ALIVE_PARTIAL:-0}" in ''|*[!0-9]*) ALIVE_PARTIAL=0;; esac
+    if [ "$ALIVE_PARTIAL" != 0 ]; then
+      warn "alive probe was partial (rc != 0): treating the existing alive list as final for this resume"
+      ALIVE_PARTIAL=0
+      printf '0\n' > "$OUT/.alive-partial" 2>/dev/null || true
+    fi
     say "--continue: reusing alive list ($(wc -l < "$OUT/.alive-batch.txt" | tr -d ' ') host(s))"
   else
     echo "[*] alive probe (httpx over $total host(s))"
