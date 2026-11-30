@@ -475,6 +475,7 @@ run_per_host() {
         >&3 2>>"$OUT/logs/per-host.log"
       prc=$?
     fi
+    rm -f "$part/.stage" 2>/dev/null
     if [ -d "$part" ]; then
       # merges append to shared files: serialise them
       if flock "$OUT/.merge.lock" python3 "$QHELPER" merge-run "$part" "$OUT" \
@@ -519,6 +520,13 @@ run_per_host() {
       sleep 1
     done
   }
+  # A part keeps its .stage marker after its child exits, so a resumed run that
+  # has 200 unfinished parts printed "hostA|query | hostB|forms | ..." and
+  # looked like it was scanning many hosts despite --per-host-jobs 1. Only the
+  # live child may own a marker.
+  for _p in "$parts"/*/; do
+    [ -d "$_p" ] && rm -f "$_p/.stage" 2>/dev/null
+  done
   ph_status & PH_SPID=$!
 
   WPIDS=()
