@@ -164,6 +164,8 @@ VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-900}"
 FORMS_POST_EXPLICIT=0; FORMS_POST_ASSUMED=0
 if [ "${XSS_FORMS_POST:-0}" = 1 ]; then FORMS_POST=1; FORMS_POST_EXPLICIT=1; FORMS_POST_ASSUMED=1; fi
 DO_GAU=1; DO_CRAWL=1; DO_VERIFY=0; DO_FORMS=1; DO_JS=1
+# DAST batches can silently drop inputs; zero-hit batches get a slow retest
+SLOW_RETEST="${XSS_SLOW_RETEST:-1}"; SLOW_CHUNK="${XSS_SLOW_CHUNK:-4}"
 : "${FORMS_POST:=0}"
 VERIFY_EXPLICIT=0; RATE_SET=0; CONC_SET=0; DISK_SET=0; NOTIFY_EXPLICIT=0
 ACCEPT_FAILED=0
@@ -1790,6 +1792,27 @@ while :; do
   wait "$LW_PID" 2>/dev/null
   [ -s "$BJ" ] && python3 "$QHELPER" live-watch "$Q" "$BJ" "$OUT/.live-off.$$" "hit" 0 \
     >&3 2>>"$LOGS/live.log"
+  # nuclei DAST silently skips some inputs when a batch mixes many URLs: a sink
+  # that reflects perfectly on its own can come back empty inside a large batch.
+  # Before a zero-hit batch is marked done, retest it in small chunks.
+  if [ "$RC" -eq 0 ] && [ "$SLOW_RETEST" = 1 ] && [ ! -s "$BJ" ] && [ "$COUNT" -gt 4 ]; then
+    warn "slow retest: batch $BATCH_IDX had no hits; retesting in chunks of $SLOW_CHUNK"
+    SR_D="$OUT/.slow-retest"
+    mkdir -p "$SR_D"; rm -f "$SR_D"/*.txt 2>/dev/null || true
+    awk -v d="$SR_D" -v n="$SLOW_CHUNK" 'NF{print > (d "/c" int((NR-1)/n) ".txt")}' \
+      "$OUT/.batch.$$.bak"
+    for cf in "$SR_D"/c*.txt; do
+      [ -s "$cf" ] || continue
+      timeout --foreground "$NUCLEI_TIMEOUT" "$NUCLEI_BIN" -l "$cf" -dast -t "$TPL_DIR" \
+        -tags candidate -c 6 -rl 30 -timeout 10 -retries 1 \
+        ${NHDR[@]+"${NHDR[@]}"} -silent -jsonl -ot -or -o "$BJ.slow" \
+        >/dev/null 2>>"$LOGS/nuclei-retest-$BATCH_IDX.log"
+      [ -s "$BJ.slow" ] && cat "$BJ.slow" >> "$BJ"
+      rm -f "$BJ.slow"
+    done
+    [ -s "$BJ" ] && warn "slow retest: batch $BATCH_IDX recovered $(wc -l < "$BJ" | tr -d ' ') hit(s)"
+    rm -rf "$SR_D"
+  fi
   if [ "$RC" -eq 0 ]; then
     if [ ! -s "$OUT/.batch.$$.txt" ] && [ -s "$OUT/.batch.$$.bak" ]; then
       cp -f "$OUT/.batch.$$.bak" "$OUT/.batch.$$.txt" 2>/dev/null || true
