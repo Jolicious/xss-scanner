@@ -264,7 +264,7 @@ def _headers():
 
 
 def http_request(url, allowed, method="GET", data=None, ctype=None,
-                 extra_headers=None):
+                 extra_headers=None, timeout=None):
     """Single request with scope enforcement and no redirect following.
 
     extra_headers lets callers mirror a browser's Accept header: content
@@ -283,7 +283,7 @@ def http_request(url, allowed, method="GET", data=None, ctype=None,
         headers["Content-Type"] = ctype
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with _opener().open(req, timeout=PROBE_TIMEOUT) as r:
+        with _opener().open(req, timeout=(timeout or PROBE_TIMEOUT)) as r:
             out["status"] = getattr(r, "status", r.getcode())
             out["ctype"] = r.headers.get("Content-Type", "")
             out["body"] = r.read(400000).decode("utf-8", "replace")
@@ -2400,12 +2400,42 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
             pass
     budget = float(os.environ.get("FORMS_BUDGET", "0") or 0)
     if budget <= 0:
-        budget = min(1800.0, max(120.0, 20.0 + 0.5 * len(pages)))
+        # 0.5s/page was too small: a slow CGI host deferred the entire page
+        # list every pass, so the shell loop re-ran form-plan forever without
+        # ever finishing a page.
+        budget = min(3600.0, max(300.0, 30.0 + 1.5 * len(pages)))
     started = time.time()
     added = rejected = errors = dropped = 0
+    harvest_total = 0
     allow_post = os.environ.get("FORMS_POST", "0") == "1"
     deferred = []
-    for idx, page in enumerate(pages):
+
+    def _fetch_follow(u):
+        """Fetch a page and follow up to 3 in-scope redirects.
+
+        CGI hosts commonly answer extensionless routes with 301 (e.g.
+        /product-info -> /product-info/). Without following, the page is
+        recorded as failed and the forms-only endpoint it links to
+        (ncdump.cgi) is never discovered.
+        """
+        r = http_request(u, allowed)
+        hops = 0
+        while hops < 3:
+            loc = r.get("redirect") or ""
+            if r["error"] != "redirect_not_followed" and r["status"] not in (
+                    301, 302, 303, 307, 308):
+                break
+            if not loc:
+                break
+            nxt = urllib.parse.urljoin(u, loc)
+            if not in_scope(nxt, allowed) or nxt == u:
+                break
+            u, hops = nxt, hops + 1
+            r = http_request(u, allowed)
+        return r
+    idx = 0
+    while idx < len(pages):
+        page = pages[idx]
         if time.time() - started > budget:
             deferred = pages[idx:]
             for p in deferred:
@@ -2423,26 +2453,44 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
             c.execute("INSERT INTO discovery(source,key,status,rc,ts)"
                       " VALUES('forms',?,'done',0,?) ON CONFLICT(source,key) DO UPDATE SET"
                       " status='done', rc=0, ts=excluded.ts", (page, now()))
+            idx += 1
             continue
         c.execute("INSERT INTO discovery(source,key,status,rc,ts)"
                   " VALUES('forms',?,'processing',0,?) ON CONFLICT(source,key) DO UPDATE SET"
                   " status='processing', ts=excluded.ts", (page, now()))
-        res = http_request(page, allowed)
+        res = _fetch_follow(page)
         if res["error"] or res["status"] != 200:
             # transient throttling/5xx is common on CGI hosts: one retry
             time.sleep(1.0)
-            res = http_request(page, allowed)
+            res = _fetch_follow(page)
         if res["error"] or res["status"] != 200:
             errors += 1
             c.execute("INSERT INTO discovery(source,key,status,rc,ts)"
                       " VALUES('forms',?,?,?,?) ON CONFLICT(source,key) DO UPDATE SET"
                       " status=excluded.status, rc=excluded.rc, ts=excluded.ts",
                       (page, "failed", res["status"] or 1, now()))
+            idx += 1
             continue
+        # Links to a CGI that renders its own form (e.g. /product-info ->
+        # /product-info/ncdump.cgi) must be harvested before the "no <form>"
+        # early exit, or form-only endpoints stay invisible.
+        if "html" in (res["ctype"] or "").lower():
+            harvested = 0
+            for m in re.finditer(r"""href=["']([^"']+\.(?:cgi|php|asp|aspx))["']""",
+                                 res["body"], re.I):
+                if harvested >= 50 or harvest_total >= 500:
+                    break
+                cand = urllib.parse.urljoin(page, m.group(1))
+                if cand in pages or not in_scope(cand, allowed):
+                    continue
+                pages.append(cand)
+                harvested += 1
+                harvest_total += 1
         if "html" not in (res["ctype"] or "").lower() or "<form" not in res["body"].lower():
             c.execute("INSERT INTO discovery(source,key,status,rc,ts)"
                       " VALUES('forms',?,'done',0,?) ON CONFLICT(source,key) DO UPDATE SET"
                       " status='done', rc=0, ts=excluded.ts", (page, now()))
+            idx += 1
             continue
         fp = FormParser()
         try:
@@ -2453,6 +2501,7 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
                       " VALUES('forms',?,'parse_error',1,?) ON CONFLICT(source,key)"
                       " DO UPDATE SET status='parse_error', rc=1, ts=excluded.ts",
                       (page, now()))
+            idx += 1
             continue
         for form in fp.forms:
             fields = form["fields"][:MAX_BODY_PARAMS]
@@ -2528,6 +2577,8 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
         c.execute("INSERT INTO discovery(source,key,status,rc,ts)"
                   " VALUES('forms',?,'done',0,?) ON CONFLICT(source,key) DO UPDATE SET"
                   " status='done', rc=0, ts=excluded.ts", (page, now()))
+        idx += 1
+    extra_pages = len(pages) - len(todo)
     for page in todo[ (max_pages if max_pages else len(todo)) : ]:
         c.execute("INSERT INTO discovery(source,key,status,rc,ts)"
                   " VALUES('forms',?,'partial',?,?) ON CONFLICT(source,key) DO UPDATE SET"
@@ -2742,6 +2793,10 @@ def cmd_probe_body(spec_file, out_jsonl, status_file=""):
         pmax = int(os.environ.get("BODY_PAYLOAD_MAX", "4") or 4)
     except Exception:
         pmax = 4
+    try:
+        body_timeout = int(os.environ.get("BODY_PROBE_TIMEOUT", "30") or 30)
+    except Exception:
+        body_timeout = 30
     started = time.time()
 
     def overdue():
@@ -2762,7 +2817,16 @@ def cmd_probe_body(spec_file, out_jsonl, status_file=""):
 
     DEFAULTS = {"version": "V3", "level": "L1", "product": "NRB",
                 "site": "zzSITE", "no_qa": "0", "no_flags": "0",
-                "sdate": "20200901", "edate": "20200902"}
+                "sdate": "20200901", "edate": "20200902",
+                # date/format companions: a CGI that validates them answers 500
+                # when they are the filler "1", which hid real reflections
+                "startyear": "2024", "endyear": "2024",
+                "syear": "2024", "eyear": "2024",
+                "year": "2024", "month": "1", "day": "1",
+                "smonth": "1", "emonth": "1", "sday": "1", "eday": "1",
+                "date": "20240101", "time": "20240101",
+                "format": "html", "sites": "all", "galion": "MPLNET",
+                "newvisit": "0", "showfilecount": "0"}
 
     def js_pairs(spec):
         fields = spec.get("fields") or []
@@ -2903,7 +2967,26 @@ def cmd_probe_body(spec_file, out_jsonl, status_file=""):
                     req_url = url
                     data = urllib.parse.urlencode(kv).encode()
                     ctype = "application/x-www-form-urlencoded"
-                res = http_request(req_url, allowed, method, data, ctype)
+                res = http_request(req_url, allowed, method, data, ctype,
+                                   timeout=body_timeout)
+                if res["error"]:
+                    # retry once with every companion field at a plausible
+                    # default: validated CGI fields reject the "1" filler
+                    alt = [[n, DEFAULTS.get(n, v)] for n, v in pairs]
+                    alt[idx][1] = tagged
+                    kv2 = [tuple(q) for q in alt]
+                    if method.upper() == "GET":
+                        req_url2 = url + ("&" if "?" in url else "?") + \
+                            urllib.parse.urlencode(kv2)
+                        d2, c2 = None, None
+                    else:
+                        req_url2 = url
+                        d2 = urllib.parse.urlencode(kv2).encode()
+                        c2 = "application/x-www-form-urlencoded"
+                    res = http_request(req_url2, allowed, method, d2, c2,
+                                       timeout=max(body_timeout, 60))
+                    if not res["error"]:
+                        req_url, data, ctype = req_url2, d2, c2
                 if res["error"]:
                     _note(url, method, pairs[idx][0], idx, "error")
                     st["failed"] += 1

@@ -1715,6 +1715,7 @@ if [ "$DO_FORMS" = 1 ]; then
   stage "forms"
   echo "[*] form discovery from $(wc -l < "$OUT/pages.txt") candidate page(s) (shallow pages first, cap ${FORM_PAGE_CAP:-0}=all)"
   FI=0
+  FORMS_PREV=-1
   while [ "$FI" -lt "${FORM_LOOP_MAX:-100}" ]; do
     FI=$((FI + 1))
     timeout --foreground "$STEP_TIMEOUT" python3 "$QHELPER" form-plan "$Q" "$OUT/pages.txt" "$FORM_MAX" \
@@ -1724,7 +1725,14 @@ if [ "$DO_FORMS" = 1 ]; then
       die "form discovery: scope policy missing/empty"
     fi
     if [ -s "$FORMS_QUEUE_FILE" ]; then
-      echo "[*] form discovery: pass $FI done, $(wc -l < "$FORMS_QUEUE_FILE") page(s) queued, continuing"
+      FORMS_NOW=$(wc -l < "$FORMS_QUEUE_FILE" | tr -d ' ')
+      case "$FORMS_NOW" in ''|*[!0-9]*) FORMS_NOW=0;; esac
+      if [ "$FORMS_PREV" -ge 0 ] && [ "$FORMS_NOW" -ge "$FORMS_PREV" ]; then
+        warn "form discovery: no progress ($FORMS_NOW page(s) still queued, was $FORMS_PREV); stopping the loop"
+        break
+      fi
+      FORMS_PREV=$FORMS_NOW
+      echo "[*] form discovery: pass $FI done, $FORMS_NOW page(s) queued, continuing"
       continue
     fi
     break
