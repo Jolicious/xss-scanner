@@ -1912,6 +1912,7 @@ def cmd_js_extract(js_dir, limit="0"):
 
     SKIP_KEYS = {"data", "headers", "method", "url", "body", "type", "mode",
                  "cache", "credentials", "signal", "timeout", "responseType",
+                 "params", "query", "searchParams", "form", "formData", "json",
                  "withCredentials", "onUploadProgress", "paramsSerializer",
                  "contentType", "accept", "auth", "xsrfCookieName"}
 

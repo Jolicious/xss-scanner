@@ -11,6 +11,8 @@ echo "== python syntax"
 python3 -m py_compile xss-queue.py xss-report.py || RC=1
 echo "== queue regressions"
 python3 tests/test_host_status.py || RC=1
+echo "== js-extract regression"
+python3 tests/test_js_extract.py || RC=1
 echo "== notify regression"
 bash tests/test_notify.sh || RC=1
 echo "== resume regression"
