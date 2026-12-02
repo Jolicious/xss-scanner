@@ -1475,6 +1475,9 @@ if [ "$DO_CRAWL" = 1 ] && { [ "$REDISCOVER" = 1 ] || [ "$DISC" != "done" ]; }; t
   fi
   if [ "$N_HOSTS" -ge 200 ]; then K_DEPTH=2; else K_DEPTH=3; fi
   [ "${PER_HOST_CHILD:-0}" = 1 ] && K_DEPTH=3
+  # katana at the full scan rate gets throttled by link-heavy targets
+  # (nexus.sie.sony.com: -rl 60 -c 12 -> 2 urls, -rl 20 -c 6 -> 4366 urls)
+  K_RATE="${CRAWL_RATE:-20}"; K_CONC="${CRAWL_CONC:-6}"
   KMARK="$OUT/.crawl-inited"
   if [ ! -f "$KMARK" ]; then
     rm -rf "$OUT/.crawl-pending" "$OUT/.crawl-failed"
@@ -1506,7 +1509,7 @@ if [ "$DO_CRAWL" = 1 ] && { [ "$REDISCOVER" = 1 ] || [ "$DISC" != "done" ]; }; t
       echo "[*] crawl pass $K_PASS at $(date +%H:%M:%S): $KC host(s) ($(basename "$kf"))"
   stage "crawl"
       timeout --foreground "$K_TIMEOUT" katana -list "$kf" -d "$K_DEPTH" -jc -fs fqdn \
-        -ct "${K_CT}s" -kf robotstxt -kf sitemapxml -fsu -rl "$RATE" -c "$CONC" -timeout 10 -silent \
+        -ct "${K_CT}s" -kf robotstxt -kf sitemapxml -fsu -rl "$K_RATE" -c "$K_CONC" -timeout 15 -silent \
         ${NHDR[@]+"${NHDR[@]}"} > "$URLTMP" 2>>"$LOGS/katana.log"
       prc=$?
       irc=0
@@ -1524,10 +1527,8 @@ if [ "$DO_CRAWL" = 1 ] && { [ "$REDISCOVER" = 1 ] || [ "$DISC" != "done" ]; }; t
           K_WAIT=$(( 45 * K_RETRY_DONE ))
           warn "crawl returned only $UC url(s) for this host; retry $K_RETRY_DONE/2 in ${K_WAIT}s at half rate"
           sleep "$K_WAIT"
-          KR=$(( RATE / 2 )); [ "$KR" -lt 5 ] && KR=5
-          PC=$(( CONC / 2 )); [ "$PC" -lt 2 ] && PC=2
           timeout --foreground "$K_TIMEOUT" katana -list "$kf" -d "$K_DEPTH" -jc -fs fqdn \
-            -ct "${K_CT}s" -kf robotstxt -kf sitemapxml -fsu -rl "$KR" -c "$PC" -timeout 10 -silent \
+            -ct "${K_CT}s" -kf robotstxt -kf sitemapxml -fsu -rl "$K_RATE" -c "$K_CONC" -timeout 15 -silent \
             ${NHDR[@]+"${NHDR[@]}"} > "$URLTMP" 2>>"$LOGS/katana.log"
           if [ -s "$URLTMP" ]; then ingest < "$URLTMP"; fi
           : > "$URLTMP"
