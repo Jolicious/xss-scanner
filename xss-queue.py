@@ -78,6 +78,14 @@ TOKEN_RE = re.compile(r"XSS_CONFIRMED_[0-9a-f]{12}")
 
 def connect(path):
     c = sqlite3.connect(path, timeout=60, isolation_level=None)
+    # the queue is read and written by several processes (discovery, batches,
+    # supervisor restarts): WAL plus a long busy timeout stops a reader from
+    # failing with "database is locked" and silently skipping work.
+    try:
+        c.execute("PRAGMA busy_timeout=60000")
+        c.execute("PRAGMA journal_mode=WAL")
+    except Exception:
+        pass
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA synchronous=FULL")
     c.execute("PRAGMA busy_timeout=30000")
@@ -87,7 +95,8 @@ def connect(path):
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS urls(
         id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL,
-        state TEXT NOT NULL DEFAULT 'pending', tries INTEGER NOT NULL DEFAULT 0)""",
+        state TEXT NOT NULL DEFAULT 'pending', tries INTEGER NOT NULL DEFAULT 0,
+        prio INTEGER NOT NULL DEFAULT 0)""",
     "CREATE INDEX IF NOT EXISTS idx_urls_state ON urls(state, id)",
     """CREATE TABLE IF NOT EXISTS jsurls(
         url TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'pending')""",
@@ -402,12 +411,64 @@ def _claim_rows(c, sql, args, n):
     return rows, ids
 
 
+def _ensure_prio(c):
+    """Add urls.prio and rank pending URLs by how much their parameters matter.
+
+    Crawl/gau produce thousands of URLs whose query is Liferay boilerplate
+    (p_p_id, p_p_lifecycle, _82_redirect). Those are low value. A parameter name
+    from the wordlist that is not framework boilerplate (loginError, portal_id,
+    redirect, file, url, ...) is exactly what param-mine and JS mining look for,
+    so it is tested first instead of waiting behind the crawl flood.
+    """
+    cols = [r[1] for r in c.execute("PRAGMA table_info(urls)")]
+    if "prio" not in cols:
+        c.execute("ALTER TABLE urls ADD COLUMN prio INTEGER NOT NULL DEFAULT 0")
+        c.commit()
+    words = set()
+    for cand in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "params.txt"),
+                 os.path.join(os.getcwd(), "params.txt")):
+        try:
+            with open(cand, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    w = line.strip().lower()
+                    if w and not w.startswith("#"):
+                        words.add(w)
+            break
+        except Exception:
+            continue
+    if not words:
+        return
+    import urllib.parse as _up
+    BOILER = re.compile(r"^(?:p_p_|_\d+_|jsessionid$|languageid$|struts_action$|"
+                        r"themeid$|p_l_id$|p_v_l_s_g_id$|refererplid$|p_p_state$)")
+    rows = c.execute("SELECT id, url, prio FROM urls WHERE state='pending'"
+                     " LIMIT 50000").fetchall()
+    updates = []
+    for uid, url, cur in rows:
+        try:
+            keys = {k.lower() for k in _up.parse_qs(_up.urlsplit(url).query)}
+        except Exception:
+            continue
+        useful = {k for k in keys & words if not BOILER.match(k)}
+        prio = 2 if useful else (1 if keys & words else 0)
+        if prio != cur:
+            updates.append((prio, uid))
+    if updates:
+        c.executemany("UPDATE urls SET prio=? WHERE id=?", updates)
+        c.commit()
+
+
 def cmd_batch(db, n, out_file):
     n = int(n)
     c = connect(db)
     ensure(c)
+    try:
+        _ensure_prio(c)
+    except Exception as e:
+        print("[-] prio migration: %s" % e, file=sys.stderr)
     rows, ids = _claim_rows(
-        c, "SELECT id, url FROM urls WHERE state='pending' ORDER BY id LIMIT ?", (), n)
+        c, "SELECT id, url FROM urls WHERE state='pending'"
+           " ORDER BY prio DESC, id LIMIT ?", (), n)
     with open(out_file, "w", encoding="utf-8") as fh:
         for _, url in rows:
             fh.write(url + "\n")
@@ -2381,9 +2442,12 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
     all_pages = [l.strip() for l in open(pages_file, encoding="utf-8", errors="replace")
                  if l.strip()]
     rediscover = os.environ.get("FORMS_REDISCOVER", "0") == "1"
+    # 'failed' is terminal too: a dead URL (404/timeout) would otherwise be
+    # fetched again on every pass, so this stage never ended on link-heavy
+    # hosts (mplnet: 4227 candidate pages, ~900 permanently dead).
     done = set() if rediscover else {
         k for (k,) in c.execute("SELECT key FROM discovery"
-                                " WHERE source='forms' AND status='done'")}
+                                " WHERE source='forms' AND status IN ('done','failed')")}
     stale = [k for (k,) in c.execute(
         "SELECT key FROM discovery WHERE source='forms' AND status='processing'")]
     todo = stale + [p for p in all_pages if p not in done and p not in stale]
@@ -2434,9 +2498,46 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
             u, hops = nxt, hops + 1
             r = http_request(u, allowed)
         return r
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Serial fetching dominated this stage: a 4000-page site spent tens of
+    # minutes just in round trips. Fetch a small window ahead in parallel and
+    # keep processing strictly in order, so behaviour stays identical.
+    fconc = int(os.environ.get("FORMS_CONC", "4") or 8)
+    if fconc < 1:
+        fconc = 1
+    pool = ThreadPoolExecutor(max_workers=fconc)
+    window = fconc * 3
+    fut_by_idx = {}
+
+    def _fetch_retry(page):
+        r = _fetch_follow(page)
+        if r["error"] or r["status"] != 200:
+            # transient throttling/5xx is common on CGI hosts: one retry
+            time.sleep(1.0)
+            r = _fetch_follow(page)
+        return r
+
+    def _sched(i):
+        if i in fut_by_idx or i >= len(pages):
+            return
+        page = pages[i]
+        try:
+            path = urlsplit(page).path or ""
+        except Exception:
+            path = ""
+        if any(ch in path for ch in (":", "*")):
+            fut_by_idx[i] = None
+            return
+        fut_by_idx[i] = pool.submit(_fetch_retry, page)
+
+    for _i in range(window):
+        _sched(_i)
+
     idx = 0
     while idx < len(pages):
         page = pages[idx]
+        _sched(idx + window)
         if time.time() - started > budget:
             deferred = pages[idx:]
             for p in deferred:
@@ -2459,11 +2560,12 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
         c.execute("INSERT INTO discovery(source,key,status,rc,ts)"
                   " VALUES('forms',?,'processing',0,?) ON CONFLICT(source,key) DO UPDATE SET"
                   " status='processing', ts=excluded.ts", (page, now()))
-        res = _fetch_follow(page)
-        if res["error"] or res["status"] != 200:
-            # transient throttling/5xx is common on CGI hosts: one retry
-            time.sleep(1.0)
-            res = _fetch_follow(page)
+        _f = fut_by_idx.pop(idx, None)
+        res = _f.result() if _f is not None else None
+        if res is None:
+            # route template / unfetchable index: handled above
+            idx += 1
+            continue
         if res["error"] or res["status"] != 200:
             errors += 1
             c.execute("INSERT INTO discovery(source,key,status,rc,ts)"

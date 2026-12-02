@@ -166,6 +166,8 @@ if [ "${XSS_FORMS_POST:-0}" = 1 ]; then FORMS_POST=1; FORMS_POST_EXPLICIT=1; FOR
 DO_GAU=1; DO_CRAWL=1; DO_VERIFY=0; DO_FORMS=1; DO_JS=1
 # DAST batches can silently drop inputs; zero-hit batches get a slow retest
 SLOW_RETEST="${XSS_SLOW_RETEST:-1}"; SLOW_CHUNK="${XSS_SLOW_CHUNK:-4}"
+# discovery/testing interleave: seconds of testing between discovery steps
+WAVE_SECS="${XSS_WAVE_SECS:-120}"
 : "${FORMS_POST:=0}"
 VERIFY_EXPLICIT=0; RATE_SET=0; CONC_SET=0; DISK_SET=0; NOTIFY_EXPLICIT=0
 ACCEPT_FAILED=0
@@ -1172,6 +1174,166 @@ if [ "$DO_FORMS" = 1 ]; then
   rm -f "$OUT/.targets.txt"
 fi
 
+disk_ok() {
+  local used free
+  used=$(du -sm "$OUT" 2>/dev/null | cut -f1); used=${used:-0}
+  free=$(df -Pm "$OUT" 2>/dev/null | awk 'NR==2 {print $4}'); free=${free:-0}
+  if [ "$used" -ge "$MAX_DISK_MB" ]; then warn "disk guard: ${used}MB >= ${MAX_DISK_MB}MB"; return 1; fi
+  if [ "$free" -gt 0 ] && [ "$free" -lt 200 ]; then warn "free space ${free}MB is low"; return 1; fi
+  return 0
+}
+
+
+# ---- 7. query batches (function: also called in waves during discovery) ----
+QUERY_DEADLINE=0
+query_stage() {
+BATCH_IDX=${BATCH_IDX:-0}; FAILED_BATCHES=${FAILED_BATCHES:-0}
+BATCH_IDX=0; FAILED_BATCHES=0
+python3 "$QHELPER" promote-urls "$Q" 2>/dev/null || true
+while :; do
+  if [ -f "$OUT/STOP" ]; then
+    warn "STOP file present: finishing after current batch"
+    break
+  fi
+  if [ "${QUERY_DEADLINE:-0}" -gt 0 ] && [ "$(date +%s)" -ge "$QUERY_DEADLINE" ]; then
+    warn "wave: yielding query stage, discovery continues"
+    break
+  fi
+  disk_ok || { warn "stopping before next query batch; work stays queued"; break; }
+  COUNT=$(python3 "$QHELPER" batch "$Q" "$BATCH_SIZE" "$OUT/.batch.$$.txt")
+  case "$COUNT" in ''|*[!0-9]*) die "queue batch failed";; esac
+  [ "$COUNT" -gt 0 ] || break
+  BATCH_IDX=$((BATCH_IDX + 1))
+  BJ="$OUT/.batch.$BATCH_IDX.$$.jsonl"
+  cp -f "$OUT/.batch.$$.txt" "$OUT/.batch.$$.bak" 2>/dev/null || true
+  echo "[*] query batch $BATCH_IDX at $(date +%H:%M:%S): $COUNT url(s)"
+  stage "query"
+  rm -f "$OUT/.live-off.$$"
+  python3 "$QHELPER" live-watch "$Q" "$BJ" "$OUT/.live-off.$$" "hit" $$ \
+    >&3 2>>"$LOGS/live.log" &
+  LW_PID=$!
+  timeout --foreground "$NUCLEI_TIMEOUT" "$NUCLEI_BIN" -l "$OUT/.batch.$$.txt" -dast -t "$TPL_DIR" \
+    -tags candidate -c "$CONC" -rl "$RATE" -timeout 10 -retries 1 \
+    ${NHDR[@]+"${NHDR[@]}"} -silent -jsonl -ot -or -o "$BJ" \
+    >/dev/null 2>>"$LOGS/nuclei-batch-$BATCH_IDX.log"
+  RC=$?
+  kill "$LW_PID" 2>/dev/null
+  wait "$LW_PID" 2>/dev/null
+  [ -s "$BJ" ] && python3 "$QHELPER" live-watch "$Q" "$BJ" "$OUT/.live-off.$$" "hit" 0 \
+    >&3 2>>"$LOGS/live.log"
+  # nuclei DAST silently skips some inputs when a batch mixes many URLs: a sink
+  # that reflects perfectly on its own can come back empty inside a large batch.
+  # Before a zero-hit batch is marked done, retest it in small chunks.
+  if [ "$RC" -eq 0 ] && [ "$SLOW_RETEST" = 1 ] && [ ! -s "$BJ" ] && [ "$COUNT" -gt 4 ]; then
+    warn "slow retest: batch $BATCH_IDX had no hits; retesting in chunks of $SLOW_CHUNK"
+    SR_D="$OUT/.slow-retest"
+    mkdir -p "$SR_D"; rm -f "$SR_D"/*.txt 2>/dev/null || true
+    awk -v d="$SR_D" -v n="$SLOW_CHUNK" 'NF{print > (d "/c" int((NR-1)/n) ".txt")}' \
+      "$OUT/.batch.$$.bak"
+    for cf in "$SR_D"/c*.txt; do
+      [ -s "$cf" ] || continue
+      timeout --foreground "$NUCLEI_TIMEOUT" "$NUCLEI_BIN" -l "$cf" -dast -t "$TPL_DIR" \
+        -tags candidate -c 6 -rl 30 -timeout 10 -retries 1 \
+        ${NHDR[@]+"${NHDR[@]}"} -silent -jsonl -ot -or -o "$BJ.slow" \
+        >/dev/null 2>>"$LOGS/nuclei-retest-$BATCH_IDX.log"
+      [ -s "$BJ.slow" ] && cat "$BJ.slow" >> "$BJ"
+      rm -f "$BJ.slow"
+    done
+    [ -s "$BJ" ] && warn "slow retest: batch $BATCH_IDX recovered $(wc -l < "$BJ" | tr -d ' ') hit(s)"
+    rm -rf "$SR_D"
+  fi
+  if [ "$RC" -eq 0 ]; then
+    if [ ! -s "$OUT/.batch.$$.txt" ] && [ -s "$OUT/.batch.$$.bak" ]; then
+      cp -f "$OUT/.batch.$$.bak" "$OUT/.batch.$$.txt" 2>/dev/null || true
+    fi
+    if ! python3 "$QHELPER" commit-batch "$Q" "$OUT/.batch.$$.txt" "$BJ" 2>>"$LOGS/commit.log"; then
+      FAILED_BATCHES=$((FAILED_BATCHES + 1))
+      warn "batch $BATCH_IDX commit rejected (missing/invalid output); urls kept for retry"
+      [ -s "$BJ" ] && cp -f "$BJ" "$OUT/kept-batch-$BATCH_IDX.jsonl"
+      python3 "$QHELPER" abort-batch "$Q" "$OUT/.batch.$$.txt" 2>/dev/null || true
+      mv -f "$OUT/.batch.$$.txt" "$OUT/failed-batch-$BATCH_IDX.txt" 2>/dev/null || true
+    rm -f "$OUT/.batch.$$.bak"
+      rm -f "$OUT/.batch.$$.bak"
+      [ "$STRICT" = 1 ] && die "batch commit rejected; state retained (re-run -o $OUT)"
+    else
+      python3 "$QHELPER" ctxfilter "$Q" 2>>"$LOGS/context.log" || true
+      [ "$SILENT" = 1 ] && python3 "$QHELPER" show-findings "$Q" "query batch $BATCH_IDX" | emit
+      host_progress
+      if [ "$NOTIFY" = 1 ] && [ "$NOTIFY_LIVE" = 1 ] && [ -s "$BJ" ] \
+         && { [ "$DO_VERIFY" = 0 ] || [ "${NOTIFY_CANDIDATES:-0}" = 1 ]; }; then
+        NC=$(python3 "$QHELPER" new-candidates "$Q" "$OUT/.notify-live.txt" \
+               "$OUT/.cand-notified.id" "$OUT/.cand-notified.keys" 2>>"$LOGS/notify.log" || echo 0)
+        case "${NC:-0}" in ''|*[!0-9]*) NC=0;; esac
+        if [ "$NC" -gt 0 ] && notify_file "$OUT/.notify-live.txt" "query batch $BATCH_IDX"; then
+          cat "$OUT/.cand-notified.keys.pending" >> "$OUT/.cand-notified.keys" 2>/dev/null || true
+          [ -f "$OUT/.cand-notified.id.pending" ] && \
+            mv -f "$OUT/.cand-notified.id.pending" "$OUT/.cand-notified.id"
+        fi
+        rm -f "$OUT/.cand-notified.keys.pending" "$OUT/.notify-live.txt"
+        rm -f "$OUT/.notify-live.txt"
+      fi
+      # hosts that started throttling during this batch get their URLs requeued
+      if [ "$DO_REQUEUE_THROTTLED" = 1 ]; then
+        TH_HOSTS=$(sed -E 's#^https?://##; s#[/:?#].*$##' "$OUT/.batch.$$.txt" \
+                   | sort -u | head -40)
+        for th in $TH_HOSTS; do
+          [ -n "$th" ] || continue
+          TH_CODE=$(curl -s "${CURL_TLS[@]+"${CURL_TLS[@]}"}" -o /dev/null -w '%{http_code}' --max-time 10 \
+                      ${NHDR[@]+"${NHDR[@]}"} "https://$th/" 2>/dev/null)
+          case "$TH_CODE" in
+            429|503)
+              RQ=$(python3 "$QHELPER" requeue-host "$Q" "$th" 2>/dev/null || echo 0)
+              [ "${RQ:-0}" -gt 0 ] && warn "throttled host $th (HTTP $TH_CODE): requeued ${RQ} url(s)"
+              ;;
+          esac
+        done
+      fi
+      python3 "$QHELPER" meta-incr "$Q" detection_batches >/dev/null 2>&1 || true
+      rm -f "$OUT/.batch.$$.txt" "$OUT/.batch.$$.bak" "$BJ"
+      trim_log "$LOGS/nuclei-batch-$BATCH_IDX.log" 4194304
+    fi
+  else
+    FAILED_BATCHES=$((FAILED_BATCHES + 1))
+    warn "nuclei batch $BATCH_IDX rc=$RC (timeout=$([ "$RC" = 124 ] && echo yes || echo no))"
+    python3 "$QHELPER" abort-batch "$Q" "$OUT/.batch.$$.txt" "$RC" 2>/dev/null || true
+    mv -f "$OUT/.batch.$$.txt" "$OUT/failed-batch-$BATCH_IDX.txt" 2>/dev/null || true
+    [ -s "$BJ" ] && mv -f "$BJ" "$OUT/failed-batch-$BATCH_IDX.jsonl"
+    if [ "$RC" -eq 124 ]; then
+      NEW=$(( BATCH_SIZE / 2 )); [ "$NEW" -lt 500 ] && NEW=500
+      if [ "$NEW" -lt "$BATCH_SIZE" ]; then
+        warn "auto-tune: query batch too slow ($BATCH_SIZE -> $NEW urls per batch)"
+        BATCH_SIZE=$NEW
+      fi
+      if [ "${TIMEOUT_RETRIES:-0}" -lt 3 ]; then
+        TIMEOUT_RETRIES=$(( ${TIMEOUT_RETRIES:-0} + 1 ))
+        python3 "$QHELPER" retry "$Q" 2>/dev/null || true
+        warn "query batch $BATCH_IDX timed out; requeued for retry with smaller batch ($TIMEOUT_RETRIES/3)"
+      else
+        warn "query batch $BATCH_IDX timed out repeatedly; left failed for --retry-failed"
+      fi
+    else
+      [ "$STRICT" = 1 ] && die "batch $BATCH_IDX failed rc=$RC; re-run -o $OUT --retry-failed"
+    fi
+  fi
+done
+}
+
+# Take turns: test what is already queued, then keep discovering. Without
+# this the scanner finds thousands of URLs before it tests any of them.
+wave_drain() {
+  [ "${WAVE_SECS:-0}" -gt 0 ] || return 0
+  [ "${PER_HOST_CHILD:-0}" = 1 ] && return 0
+  [ "${WAVE_PAUSED:-0}" = 1 ] && return 0
+  local pend
+  pend=$(python3 "$QHELPER" url-count "$Q" 2>/dev/null || echo 0)
+  case "$pend" in ''|*[!0-9]*) pend=0;; esac
+  [ "$pend" -gt 0 ] || return 0
+  echo "[*] wave: testing $pend queued url(s) for ${WAVE_SECS}s"
+  QUERY_DEADLINE=$(( $(date +%s) + WAVE_SECS ))
+  query_stage
+  QUERY_DEADLINE=0
+}
+
 # ---- 5. discovery -> queue ----
 echo "[*] discovery -> queue (batch $BATCH_SIZE, cap $MAX_TOTAL)"
 ingest() { python3 "$QHELPER" ingest "$Q" "$OUT/hosts.txt" "$MAX_TOTAL"; }
@@ -1188,7 +1350,15 @@ if [ "$DO_GAU" = 1 ]; then
   GAU_CONC="${GAU_CONC:-6}"
   GAU_TIMEOUT="${GAU_TIMEOUT:-120}"
   GAU_THREADS="${GAU_THREADS:-5}"
-  python3 "$QHELPER" discovery-done "$Q" gau > "$OUT/.gau-done.txt" 2>/dev/null || : > "$OUT/.gau-done.txt"
+  # a failed read here used to empty the skip list and re-run gau for every
+  # host on every resume: keep the previous list instead of wiping it.
+  if python3 "$QHELPER" discovery-done "$Q" gau > "$OUT/.gau-done.tmp" 2>>"$LOGS/gau.log"; then
+    mv -f "$OUT/.gau-done.tmp" "$OUT/.gau-done.txt"
+  else
+    warn "gau: discovery-done read failed; keeping previous skip list"
+    rm -f "$OUT/.gau-done.tmp"
+  fi
+  [ -f "$OUT/.gau-done.txt" ] || : > "$OUT/.gau-done.txt"
   if [ "$REDISCOVER" = 0 ] && [ -s "$OUT/.gau-done.txt" ]; then
     grep -vxF -f "$OUT/.gau-done.txt" "$OUT/gau-hosts.txt" > "$OUT/.gau-todo.txt" 2>/dev/null \
       || cp "$OUT/gau-hosts.txt" "$OUT/.gau-todo.txt"
@@ -1258,6 +1428,8 @@ EOS
   fi
   rm -f "$OUT/.gau-done.txt" "$OUT/.gau-todo.txt"
 fi
+
+wave_drain
 
 # ---- sitemap/robots harvest: cheap, exact URLs before the crawler ----
 if [ "$DO_SITEMAP" = 1 ] && [ "$HAVE_CURL" = 1 ]; then
@@ -1493,7 +1665,8 @@ EOS
         if [ "$_rc" = 0 ] && [ -s "$OUT/.js-dl/$_safe.txt" ]; then
           printf '%s\n' "$_ju" >> "$OUT/.js-done.txt"
         else
-          _n=$(grep -cF "$_ju" "$OUT/.js-retries" 2>/dev/null || echo 0)
+          _n=$(grep -cF "$_ju" "$OUT/.js-retries" 2>/dev/null)
+          case "${_n:-0}" in ''|*[!0-9]*) _n=0;; esac
           printf '%s\n' "$_ju" >> "$OUT/.js-retries"
           if [ "${_n:-0}" -ge 1 ]; then
             printf '%s\n' "$_ju" >> "$OUT/.js-done.txt"
@@ -1569,6 +1742,8 @@ EOS
   fi
 fi
 
+wave_drain
+
 # ---- hidden parameters: crawlers only see params that appear in a URL ----
 if [ "$PARAM_MINE" = 1 ]; then
   PMD=$(python3 "$QHELPER" discovery-status "$Q" param-mine pages 2>/dev/null)
@@ -1630,6 +1805,8 @@ if [ "$PARAM_MINE" = 1 ]; then
     fi
   fi
 fi
+
+wave_drain
 
 if [ "$PRODUCER_RC" -ne 0 ] && [ "$STRICT" = 1 ]; then
   die "discovery source failed (rc=$PRODUCER_RC); fix it or use --lenient"
@@ -1744,6 +1921,7 @@ if [ "$DO_FORMS" = 1 ]; then
   fi
   [ "$rc" -ne 0 ] && warn "form-plan rc=$rc (see logs/forms.log), continuing"
 fi
+wave_drain
 if [ -n "$JSON_FILE" ]; then
   python3 "$QHELPER" json-plan "$Q" "$JSON_FILE" 2>>"$LOGS/forms.log"
   rc=$?
@@ -1753,140 +1931,8 @@ if [ -n "$JSON_FILE" ]; then
   fi
 fi
 
-disk_ok() {
-  local used free
-  used=$(du -sm "$OUT" 2>/dev/null | cut -f1); used=${used:-0}
-  free=$(df -Pm "$OUT" 2>/dev/null | awk 'NR==2 {print $4}'); free=${free:-0}
-  if [ "$used" -ge "$MAX_DISK_MB" ]; then warn "disk guard: ${used}MB >= ${MAX_DISK_MB}MB"; return 1; fi
-  if [ "$free" -gt 0 ] && [ "$free" -lt 200 ]; then warn "free space ${free}MB is low"; return 1; fi
-  return 0
-}
-
-# ---- 7. query batches ----
-BATCH_IDX=0; FAILED_BATCHES=0
-python3 "$QHELPER" promote-urls "$Q" 2>/dev/null || true
-while :; do
-  if [ -f "$OUT/STOP" ]; then
-    warn "STOP file present: finishing after current batch"
-    break
-  fi
-  disk_ok || { warn "stopping before next query batch; work stays queued"; break; }
-  COUNT=$(python3 "$QHELPER" batch "$Q" "$BATCH_SIZE" "$OUT/.batch.$$.txt")
-  case "$COUNT" in ''|*[!0-9]*) die "queue batch failed";; esac
-  [ "$COUNT" -gt 0 ] || break
-  BATCH_IDX=$((BATCH_IDX + 1))
-  BJ="$OUT/.batch.$BATCH_IDX.$$.jsonl"
-  cp -f "$OUT/.batch.$$.txt" "$OUT/.batch.$$.bak" 2>/dev/null || true
-  echo "[*] query batch $BATCH_IDX at $(date +%H:%M:%S): $COUNT url(s)"
-  stage "query"
-  rm -f "$OUT/.live-off.$$"
-  python3 "$QHELPER" live-watch "$Q" "$BJ" "$OUT/.live-off.$$" "hit" $$ \
-    >&3 2>>"$LOGS/live.log" &
-  LW_PID=$!
-  timeout --foreground "$NUCLEI_TIMEOUT" "$NUCLEI_BIN" -l "$OUT/.batch.$$.txt" -dast -t "$TPL_DIR" \
-    -tags candidate -c "$CONC" -rl "$RATE" -timeout 10 -retries 1 \
-    ${NHDR[@]+"${NHDR[@]}"} -silent -jsonl -ot -or -o "$BJ" \
-    >/dev/null 2>>"$LOGS/nuclei-batch-$BATCH_IDX.log"
-  RC=$?
-  kill "$LW_PID" 2>/dev/null
-  wait "$LW_PID" 2>/dev/null
-  [ -s "$BJ" ] && python3 "$QHELPER" live-watch "$Q" "$BJ" "$OUT/.live-off.$$" "hit" 0 \
-    >&3 2>>"$LOGS/live.log"
-  # nuclei DAST silently skips some inputs when a batch mixes many URLs: a sink
-  # that reflects perfectly on its own can come back empty inside a large batch.
-  # Before a zero-hit batch is marked done, retest it in small chunks.
-  if [ "$RC" -eq 0 ] && [ "$SLOW_RETEST" = 1 ] && [ ! -s "$BJ" ] && [ "$COUNT" -gt 4 ]; then
-    warn "slow retest: batch $BATCH_IDX had no hits; retesting in chunks of $SLOW_CHUNK"
-    SR_D="$OUT/.slow-retest"
-    mkdir -p "$SR_D"; rm -f "$SR_D"/*.txt 2>/dev/null || true
-    awk -v d="$SR_D" -v n="$SLOW_CHUNK" 'NF{print > (d "/c" int((NR-1)/n) ".txt")}' \
-      "$OUT/.batch.$$.bak"
-    for cf in "$SR_D"/c*.txt; do
-      [ -s "$cf" ] || continue
-      timeout --foreground "$NUCLEI_TIMEOUT" "$NUCLEI_BIN" -l "$cf" -dast -t "$TPL_DIR" \
-        -tags candidate -c 6 -rl 30 -timeout 10 -retries 1 \
-        ${NHDR[@]+"${NHDR[@]}"} -silent -jsonl -ot -or -o "$BJ.slow" \
-        >/dev/null 2>>"$LOGS/nuclei-retest-$BATCH_IDX.log"
-      [ -s "$BJ.slow" ] && cat "$BJ.slow" >> "$BJ"
-      rm -f "$BJ.slow"
-    done
-    [ -s "$BJ" ] && warn "slow retest: batch $BATCH_IDX recovered $(wc -l < "$BJ" | tr -d ' ') hit(s)"
-    rm -rf "$SR_D"
-  fi
-  if [ "$RC" -eq 0 ]; then
-    if [ ! -s "$OUT/.batch.$$.txt" ] && [ -s "$OUT/.batch.$$.bak" ]; then
-      cp -f "$OUT/.batch.$$.bak" "$OUT/.batch.$$.txt" 2>/dev/null || true
-    fi
-    if ! python3 "$QHELPER" commit-batch "$Q" "$OUT/.batch.$$.txt" "$BJ" 2>>"$LOGS/commit.log"; then
-      FAILED_BATCHES=$((FAILED_BATCHES + 1))
-      warn "batch $BATCH_IDX commit rejected (missing/invalid output); urls kept for retry"
-      [ -s "$BJ" ] && cp -f "$BJ" "$OUT/kept-batch-$BATCH_IDX.jsonl"
-      python3 "$QHELPER" abort-batch "$Q" "$OUT/.batch.$$.txt" 2>/dev/null || true
-      mv -f "$OUT/.batch.$$.txt" "$OUT/failed-batch-$BATCH_IDX.txt" 2>/dev/null || true
-    rm -f "$OUT/.batch.$$.bak"
-      rm -f "$OUT/.batch.$$.bak"
-      [ "$STRICT" = 1 ] && die "batch commit rejected; state retained (re-run -o $OUT)"
-    else
-      python3 "$QHELPER" ctxfilter "$Q" 2>>"$LOGS/context.log" || true
-      [ "$SILENT" = 1 ] && python3 "$QHELPER" show-findings "$Q" "query batch $BATCH_IDX" | emit
-      host_progress
-      if [ "$NOTIFY" = 1 ] && [ "$NOTIFY_LIVE" = 1 ] && [ -s "$BJ" ] \
-         && { [ "$DO_VERIFY" = 0 ] || [ "${NOTIFY_CANDIDATES:-0}" = 1 ]; }; then
-        NC=$(python3 "$QHELPER" new-candidates "$Q" "$OUT/.notify-live.txt" \
-               "$OUT/.cand-notified.id" "$OUT/.cand-notified.keys" 2>>"$LOGS/notify.log" || echo 0)
-        case "${NC:-0}" in ''|*[!0-9]*) NC=0;; esac
-        if [ "$NC" -gt 0 ] && notify_file "$OUT/.notify-live.txt" "query batch $BATCH_IDX"; then
-          cat "$OUT/.cand-notified.keys.pending" >> "$OUT/.cand-notified.keys" 2>/dev/null || true
-          [ -f "$OUT/.cand-notified.id.pending" ] && \
-            mv -f "$OUT/.cand-notified.id.pending" "$OUT/.cand-notified.id"
-        fi
-        rm -f "$OUT/.cand-notified.keys.pending" "$OUT/.notify-live.txt"
-        rm -f "$OUT/.notify-live.txt"
-      fi
-      # hosts that started throttling during this batch get their URLs requeued
-      if [ "$DO_REQUEUE_THROTTLED" = 1 ]; then
-        TH_HOSTS=$(sed -E 's#^https?://##; s#[/:?#].*$##' "$OUT/.batch.$$.txt" \
-                   | sort -u | head -40)
-        for th in $TH_HOSTS; do
-          [ -n "$th" ] || continue
-          TH_CODE=$(curl -s "${CURL_TLS[@]+"${CURL_TLS[@]}"}" -o /dev/null -w '%{http_code}' --max-time 10 \
-                      ${NHDR[@]+"${NHDR[@]}"} "https://$th/" 2>/dev/null)
-          case "$TH_CODE" in
-            429|503)
-              RQ=$(python3 "$QHELPER" requeue-host "$Q" "$th" 2>/dev/null || echo 0)
-              [ "${RQ:-0}" -gt 0 ] && warn "throttled host $th (HTTP $TH_CODE): requeued ${RQ} url(s)"
-              ;;
-          esac
-        done
-      fi
-      python3 "$QHELPER" meta-incr "$Q" detection_batches >/dev/null 2>&1 || true
-      rm -f "$OUT/.batch.$$.txt" "$OUT/.batch.$$.bak" "$BJ"
-      trim_log "$LOGS/nuclei-batch-$BATCH_IDX.log" 4194304
-    fi
-  else
-    FAILED_BATCHES=$((FAILED_BATCHES + 1))
-    warn "nuclei batch $BATCH_IDX rc=$RC (timeout=$([ "$RC" = 124 ] && echo yes || echo no))"
-    python3 "$QHELPER" abort-batch "$Q" "$OUT/.batch.$$.txt" "$RC" 2>/dev/null || true
-    mv -f "$OUT/.batch.$$.txt" "$OUT/failed-batch-$BATCH_IDX.txt" 2>/dev/null || true
-    [ -s "$BJ" ] && mv -f "$BJ" "$OUT/failed-batch-$BATCH_IDX.jsonl"
-    if [ "$RC" -eq 124 ]; then
-      NEW=$(( BATCH_SIZE / 2 )); [ "$NEW" -lt 500 ] && NEW=500
-      if [ "$NEW" -lt "$BATCH_SIZE" ]; then
-        warn "auto-tune: query batch too slow ($BATCH_SIZE -> $NEW urls per batch)"
-        BATCH_SIZE=$NEW
-      fi
-      if [ "${TIMEOUT_RETRIES:-0}" -lt 3 ]; then
-        TIMEOUT_RETRIES=$(( ${TIMEOUT_RETRIES:-0} + 1 ))
-        python3 "$QHELPER" retry "$Q" 2>/dev/null || true
-        warn "query batch $BATCH_IDX timed out; requeued for retry with smaller batch ($TIMEOUT_RETRIES/3)"
-      else
-        warn "query batch $BATCH_IDX timed out repeatedly; left failed for --retry-failed"
-      fi
-    else
-      [ "$STRICT" = 1 ] && die "batch $BATCH_IDX failed rc=$RC; re-run -o $OUT --retry-failed"
-    fi
-  fi
-done
+# full drain: waves may have stopped early
+query_stage
 
 # ---- 8. path batches ----
 PIDX=0
