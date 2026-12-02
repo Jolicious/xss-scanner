@@ -2507,7 +2507,7 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
     if fconc < 1:
         fconc = 1
     pool = ThreadPoolExecutor(max_workers=fconc)
-    window = fconc * 3
+    lookahead = fconc * 3
     fut_by_idx = {}
 
     def _fetch_retry(page):
@@ -2531,13 +2531,13 @@ def cmd_form_plan(db, pages_file, max_pages="200"):
             return
         fut_by_idx[i] = pool.submit(_fetch_retry, page)
 
-    for _i in range(window):
+    for _i in range(lookahead):
         _sched(_i)
 
     idx = 0
     while idx < len(pages):
         page = pages[idx]
-        _sched(idx + window)
+        _sched(idx + lookahead)
         if time.time() - started > budget:
             deferred = pages[idx:]
             for p in deferred:
