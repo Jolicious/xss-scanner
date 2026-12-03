@@ -1,0 +1,83 @@
+#!/bin/bash
+# xssrun - run the scanner from a target file (or a single host).
+#
+#   xssrun hosts.txt
+#   xssrun hosts.txt --max-total 2000
+#   xssrun nexus.sie.sony.com
+#   xssrun hosts.txt -o /path/to/rundir
+#
+# Defaults: supervisor (auto-continue), waves on, no URL cap, forms POST +
+# api reflections, no headless verify, no notify.
+set -u
+
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -n "${XSS_SCANNER_DIR:-}" ]; then
+  SCANNER="$XSS_SCANNER_DIR"
+elif [ -x "$SELF_DIR/xss-scan.sh" ]; then
+  SCANNER="$SELF_DIR"          # run straight from the checkout
+else
+  SCANNER=/opt/xss-scan        # installed copy (xssrun in /usr/local/bin)
+fi
+BASE="${XSS_RUNS_DIR:-$HOME/xss-runs}"
+START_PWD="$PWD"
+
+usage() {
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  exit 1
+}
+
+[ $# -ge 1 ] || usage
+case "$1" in -h|--help) usage;; esac
+
+SRC="$1"; shift
+[ -n "$SRC" ] || usage
+
+OUT=""
+ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--out) OUT="${2:-}"; shift 2;;
+    *) ARGS+=("$1"); shift;;
+  esac
+done
+
+mkdir -p "$BASE"
+
+if [ -f "$SRC" ]; then
+  IN=$(cd "$(dirname "$SRC")" && pwd)/$(basename "$SRC")
+  NAME=$(basename "$SRC")
+  NAME="${NAME%.*}"
+  NAME=$(printf '%s' "$NAME" | tr 'A-Z' 'a-z' | sed 's#[^a-z0-9._-]#_#g')
+  HOSTS=$(grep -cvE '^[[:space:]]*(#|$)' "$IN" 2>/dev/null || echo 0)
+else
+  NAME=$(printf '%s' "$SRC" | tr 'A-Z' 'a-z' | sed 's#^https\?://##; s#[/:?&=]#_#g')
+  IN="$BASE/$NAME.host"
+  printf '%s\n' "$SRC" > "$IN"
+  HOSTS=1
+fi
+
+if [ -n "$OUT" ]; then
+  case "$OUT" in
+    /*) : ;;
+    *) OUT="$START_PWD/$OUT" ;;
+  esac
+else
+  OUT="$BASE/$NAME"
+fi
+
+echo "[*] input  : $IN ($HOSTS target(s))"
+echo "[*] out    : $OUT"
+echo "[*] log    : $OUT.log"
+echo
+
+export XSS_WAVE_SECS="${XSS_WAVE_SECS:-30}"
+export FORMS_BUDGET="${FORMS_BUDGET:-900}"
+export SLEEP_SECS="${SLEEP_SECS:-15}"
+export CRAWL_RATE="${CRAWL_RATE:-20}"
+export CRAWL_CONC="${CRAWL_CONC:-6}"
+
+cd "$SCANNER" || exit 1
+exec ./xss-supervise.sh -i "$IN" -o "$OUT" \
+  --forms-post --api-reflections --batch-size 20 --max-total 0 \
+  --retry-failed --accept-failed --no-verify --no-notify \
+  ${ARGS[@]+"${ARGS[@]}"}

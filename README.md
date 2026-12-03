@@ -60,6 +60,61 @@ Check:
 xss-scan -h | head -3
 ```
 
+## xssrun wrapper (recommended)
+
+`xssrun` runs one target list with the profile that survived testing on a
+ServiceNow portal, a Liferay portal and a CGI-heavy NASA host: full discovery,
+GET query + path + POST form testing, no URL cap, auto-resume. It wraps
+`xss-supervise.sh`, so a dropped SSH session resumes instead of restarting.
+
+Install (already shipped in this repo):
+
+```bash
+sudo install -m 755 xssrun /usr/local/bin/xssrun
+# no-sudo:
+install -m 755 xssrun ~/.local/bin/xssrun
+```
+
+Usage:
+
+```bash
+xssrun hosts.txt                       # file list, run dir ~/xss-runs/hosts
+xssrun hosts.txt -o /path/to/rundir    # explicit run dir
+xssrun nexus.sie.sony.com              # single host
+xssrun hosts.txt --max-total 2000      # extra flags are passed through
+xssrun hosts.txt --notify --notify-id discord
+```
+
+Per-host mode (one host at a time, own queue and completion state per host):
+
+```bash
+xssrun subd.txt -o runs/all --per-host --per-host-jobs 1
+```
+
+Defaults applied by `xssrun`:
+
+```
+--forms-post --api-reflections
+--batch-size 20 --max-total 0
+--retry-failed --accept-failed
+--no-verify --no-notify
+XSS_WAVE_SECS=30 FORMS_BUDGET=900 SLEEP_SECS=15 CRAWL_RATE=20 CRAWL_CONC=6
+```
+
+Override anything with environment variables before the command:
+
+```bash
+FORMS_BUDGET=1800 BODY_BATCH=6 BODY_TIMEOUT=7200 CRAWL_RATE=15 xssrun hosts.txt
+```
+
+Rules that matter:
+
+- one process per `-o` directory; a second launch on the same dir corrupts the queue
+- `--body-batch` small (6-10) plus a longer `BODY_TIMEOUT` for slow CGI hosts, otherwise
+  slow POST targets hit the batch timeout and are parked as untested
+- keep `--no-verify` for throughput; confirm individual candidates later with
+  `nuclei -u '<url>' -t xss-headless-verify.yaml`
+
 ## Usage
 
 ```bash
