@@ -489,6 +489,14 @@ run_per_host() {
         if [ "$_comp" = "True" ]; then
           rm -rf "$part"
         else
+          # A child that died before writing coverage used to be marked done by
+          # the merge, so the parent skipped the host forever while its own
+          # coverage stayed false: 30+ no-progress restarts. Only a part that
+          # really completed may count as a finished host.
+          if [ -f "$OUT/hosts-done.txt" ]; then
+            grep -vxF "$CF_HOST" "$OUT/hosts-done.txt" > "$OUT/hosts-done.tmp" 2>/dev/null || true
+            mv -f "$OUT/hosts-done.tmp" "$OUT/hosts-done.txt" 2>/dev/null || true
+          fi
           say "kept unfinished state for $CF_HOST (resume with --continue)"
           # name the counters that keep this host incomplete instead of just
           # "partial" with no reason
